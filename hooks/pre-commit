@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# =============================================================================
+# pre-commit hook: lint / format / type check (경량화)
+# =============================================================================
+# 설계 원칙:
+#   - opt-in: 기본 비활성화（수동 설치 필요）
+#   - 네트워크 접근 없음
+#   - 간결하고 검사 용이한 스크립트
+#   - 해당 도구가 없는 경우 정상 종료（차단하지 않음）
+#
+# 비활성화: SKIP_HOOKS=1 git commit -m "message"
+# 개별 비활성화: SKIP_PRE_COMMIT=1 git commit -m "message"
+# =============================================================================
+
+set -euo pipefail
+
+# --- 건너뛰기 ---
+if [ "${SKIP_HOOKS:-0}" = "1" ] || [ "${SKIP_PRE_COMMIT:-0}" = "1" ]; then
+  echo "[pre-commit] 건너뛰기"
+  exit 0
+fi
+
+# --- 스테이징된 파일 가져오기 ---
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+EXIT_CODE=0
+
+# --- Node.js 프로젝트 검출 ---
+if [ -f "package.json" ]; then
+  # ESLint
+  if command -v npx >/dev/null 2>&1; then
+    JS_FILES=$(echo "$STAGED_FILES" | grep -E '\.(js|jsx|ts|tsx|mjs|cjs)$' || true)
+    if [ -n "$JS_FILES" ] && { [ -f ".eslintrc.js" ] || [ -f ".eslintrc.json" ] || [ -f ".eslintrc.yml" ] || [ -f ".eslintrc.cjs" ] || [ -f "eslint.config.js" ] || [ -f "eslint.config.mjs" ]; }; then
+      echo "[pre-commit] ESLint 실행 중..."
+      echo "$JS_FILES" | tr '\n' '\0' | xargs -0 npx eslint --max-warnings=0 2>/dev/null || EXIT_CODE=1
+    fi
+
+    # Prettier
+    if [ -f ".prettierrc" ] || [ -f ".prettierrc.json" ] || [ -f ".prettierrc.js" ] || [ -f "prettier.config.js" ]; then
+      PRETTIER_FILES=$(echo "$STAGED_FILES" | grep -E '\.(js|jsx|ts|tsx|css|scss|json|md|yml|yaml)$' || true)
+      if [ -n "$PRETTIER_FILES" ]; then
+        echo "[pre-commit] Prettier 실행 중..."
+        echo "$PRETTIER_FILES" | tr '\n' '\0' | xargs -0 npx prettier --check 2>/dev/null || EXIT_CODE=1
+      fi
+    fi
+
+    # TypeScript
+    if [ -f "tsconfig.json" ]; then
+      TS_FILES=$(echo "$STAGED_FILES" | grep -E '\.(ts|tsx)$' || true)
+      if [ -n "$TS_FILES" ]; then
+        echo "[pre-commit] TypeScript 타입 체크 실행 중..."
+        npx tsc --noEmit 2>/dev/null || EXIT_CODE=1
+      fi
+    fi
+  fi
+fi
+
+# --- Python 프로젝트 검출 ---
+if [ -f "pyproject.toml" ] || [ -f "setup.py" ] || [ -f "setup.cfg" ] || [ -f "requirements.txt" ]; then
+  PY_FILES=$(echo "$STAGED_FILES" | grep -E '\.py$' || true)
+  if [ -n "$PY_FILES" ]; then
+    # ruff (빠른 Python 린터)
+    if command -v ruff >/dev/null 2>&1; then
+      echo "[pre-commit] ruff 실행 중..."
+      echo "$PY_FILES" | tr '\n' '\0' | xargs -0 ruff check 2>/dev/null || EXIT_CODE=1
+      echo "$PY_FILES" | tr '\n' '\0' | xargs -0 ruff format --check 2>/dev/null || EXIT_CODE=1
+    # flake8 폴백
+    elif command -v flake8 >/dev/null 2>&1; then
+      echo "[pre-commit] flake8 실행 중..."
+      echo "$PY_FILES" | tr '\n' '\0' | xargs -0 flake8 2>/dev/null || EXIT_CODE=1
+    fi
+
+    # mypy (타입 체크)
+    if command -v mypy >/dev/null 2>&1; then
+      echo "[pre-commit] mypy 실행 중..."
+      echo "$PY_FILES" | tr '\n' '\0' | xargs -0 mypy --ignore-missing-imports 2>/dev/null || EXIT_CODE=1
+    fi
+  fi
+fi
+
+# --- Go 프로젝트 검출 ---
+if [ -f "go.mod" ]; then
+  GO_FILES=$(echo "$STAGED_FILES" | grep -E '\.go$' || true)
+  if [ -n "$GO_FILES" ]; then
+    # gofmt
+    if command -v gofmt >/dev/null 2>&1; then
+      echo "[pre-commit] gofmt 실행 중..."
+      UNFORMATTED=$(gofmt -l $GO_FILES 2>/dev/null || true)
+      if [ -n "$UNFORMATTED" ]; then
+        echo "[pre-commit] 포맷되지 않은 파일:"
+        echo "$UNFORMATTED"
+        EXIT_CODE=1
+      fi
+    fi
+
+    # go vet
+    if command -v go >/dev/null 2>&1; then
+      echo "[pre-commit] go vet 실행 중..."
+      go vet ./... 2>/dev/null || EXIT_CODE=1
+    fi
+  fi
+fi
+
+# --- 결과 ---
+if [ $EXIT_CODE -ne 0 ]; then
+  echo ""
+  echo "[pre-commit] 검사에 실패했습니다. 수정 후 다시 커밋하세요."
+  echo "[pre-commit] 건너뛰기: SKIP_PRE_COMMIT=1 git commit -m \"message\""
+fi
+
+exit $EXIT_CODE

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# =============================================================================
+# commit-msg hook: Conventional Commits 형식 검사
+# =============================================================================
+# 設計原則:
+#   - opt-in: 기본 비활성화（수동 설치 필요）
+#   - 네트워크 접근 없음
+#   - 간결하고 검사 용이한 스크립트
+#   - 비규격 시 경고만 출력（차단하지 않음）
+#
+# 비활성화: SKIP_HOOKS=1 git commit -m "message"
+# 개별 비활성화: SKIP_COMMIT_MSG=1 git commit -m "message"
+# =============================================================================
+
+set -euo pipefail
+
+# --- 건너뛰기 ---
+if [ "${SKIP_HOOKS:-0}" = "1" ] || [ "${SKIP_COMMIT_MSG:-0}" = "1" ]; then
+  exit 0
+fi
+
+# --- 커밋 메시지 가져오기 ---
+COMMIT_MSG_FILE="$1"
+if [ ! -f "$COMMIT_MSG_FILE" ]; then
+  exit 0
+fi
+
+# 주석 및 빈 줄을 제외한 첫 번째 줄 가져오기
+FIRST_LINE=$(grep -v '^#' "$COMMIT_MSG_FILE" | grep -v '^$' | head -1 || true)
+
+if [ -z "$FIRST_LINE" ]; then
+  exit 0
+fi
+
+# --- Conventional Commits 패턴 ---
+# 형식: type(scope)?: description
+# type: feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert
+PATTERN='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\(.+\))?(!)?: .{1,}'
+
+if ! echo "$FIRST_LINE" | grep -Eq "$PATTERN"; then
+  echo ""
+  echo "========================================================================"
+  echo "[commit-msg] Conventional Commits 형식이 아닙니다（경고）"
+  echo "========================================================================"
+  echo ""
+  echo "  현재 메시지: $FIRST_LINE"
+  echo ""
+  echo "  권장 형식: <type>(<scope>): <description>"
+  echo ""
+  echo "  type 목록:"
+  echo "    feat     : 새 기능"
+  echo "    fix      : 버그 수정"
+  echo "    docs     : 문서 변경만"
+  echo "    style    : 코드 의미에 영향을 주지 않는 변경（공백, 포맷 등）"
+  echo "    refactor : 버그 수정이나 기능 추가가 아닌 코드 변경"
+  echo "    perf     : 성능 개선"
+  echo "    test     : 테스트 추가・수정"
+  echo "    build    : 빌드 시스템 또는 외부 의존성 변경"
+  echo "    ci       : CI 설정 변경"
+  echo "    chore    : 기타 변경"
+  echo "    revert   : 커밋 취소"
+  echo ""
+  echo "  예시:"
+  echo "    feat(auth): 로그인 기능 추가"
+  echo "    fix: 널 포인터 예외 수정"
+  echo "    docs(readme): 설치 방법 업데이트"
+  echo ""
+  echo "  이 메시지는 경고입니다. 커밋은 차단되지 않습니다."
+  echo "========================================================================"
+  echo ""
+fi
+
+# --- 문자 수 검사（경고만 출력） ---
+FIRST_LINE_LENGTH=${#FIRST_LINE}
+if [ "$FIRST_LINE_LENGTH" -gt 72 ]; then
+  echo "[commit-msg] 1 번째 줄이 72 자를 초과합니다（${FIRST_LINE_LENGTH} 자）. 더 짧게 만드는 것을 권장합니다."
+fi
+
+# 항상 성공 종료（차단하지 않음）
+exit 0

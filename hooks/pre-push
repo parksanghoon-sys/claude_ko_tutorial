@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# =============================================================================
+# pre-push hook: 테스트 실행 + 시크릿 스캔
+# =============================================================================
+# 설계 원칙:
+#   - opt-in: 기본 비활성화（수동 설치 필요）
+#   - 네트워크 접근 없음
+#   - 간결하고 검사 용이한 스크립트
+#   - 테스트 러너가 없는 경우 정상 종료（차단하지 않음）
+#
+# 비활성화: SKIP_HOOKS=1 git push
+# 개별 비활성화: SKIP_PRE_PUSH=1 git push
+# =============================================================================
+
+set -euo pipefail
+
+# --- 건너뛰기 ---
+if [ "${SKIP_HOOKS:-0}" = "1" ] || [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
+  echo "[pre-push] 건너뛰기"
+  exit 0
+fi
+
+EXIT_CODE=0
+
+# =============================================================================
+# 1. 시크릿 스캔（모든 프로젝트 공통）
+# =============================================================================
+echo "[pre-push] 시크릿 스캔 실행 중..."
+
+# push 대상 커밋 범위 가져오기
+REMOTE="$1"
+URL="$2"
+while read LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
+  if [ "$LOCAL_SHA" = "0000000000000000000000000000000000000000" ]; then
+    continue  # 브랜치 삭제 시 건너뛰기
+  fi
+
+  # 파일 목록을 null 구분으로 가져오기（스페이스 포함 파일명 대응）
+  if [ "$REMOTE_SHA" = "0000000000000000000000000000000000000000" ]; then
+    # 새 브랜치: merge-base 기준으로 차이 가져오기
+    MERGE_BASE=$(git merge-base origin/HEAD "$LOCAL_SHA" 2>/dev/null || git merge-base origin/main "$LOCAL_SHA" 2>/dev/null || git merge-base origin/master "$LOCAL_SHA" 2>/dev/null || echo "")
+    if [ -n "$MERGE_BASE" ]; then
+      DIFF_CMD=(git diff -z --name-only --diff-filter=ACM "$MERGE_BASE..$LOCAL_SHA")
+    else
+      DIFF_CMD=(git diff-tree -z --no-commit-id --name-only -r "$LOCAL_SHA")
+    fi
+  else
+    DIFF_CMD=(git diff -z --name-only --diff-filter=ACM "$REMOTE_SHA..$LOCAL_SHA")
+  fi
+
+  # null 구분으로 파일을 검색하여 시크릿 패턴 검색
+  SECRETS_FOUND=$("${DIFF_CMD[@]}" 2>/dev/null | while IFS= read -r -d '' file; do
+    if [ -f "$file" ]; then
+      # API 키, 토큰, 비밀번호 등의 패턴
+      grep -nEi \
+        '(api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key|password|passwd|secret[_-]?key)\s*[:=]\s*["\x27][A-Za-z0-9+/=_-]{8,}' \
+        "$file" 2>/dev/null | while read -r match; do
+          echo "  $file: $match"
+        done
+      # AWS Access Key 형식（AKIA: 장기 키, ASIA: STS 임시 크레덴셜）
+      grep -nE \
+        '(AKIA|ASIA)[0-9A-Z]{16}' \
+        "$file" 2>/dev/null | grep -vi 'test\|example\|sample\|dummy\|placeholder' | while read -r match; do
+          echo "  $file: $match"
+        done
+    fi
+  done || true)
+
+  if [ -n "$SECRETS_FOUND" ]; then
+    echo ""
+    echo "[pre-push] 시크릿 가능성이 있는 문자열을 발견했습니다:"
+    echo "$SECRETS_FOUND"
+    echo ""
+    echo "[pre-push] 오탐 시 SKIP_PRE_PUSH=1 git push 로 건너뛰세요."
+    EXIT_CODE=1
+  fi
+done
+
+# 시크릿 스캔에 실패했으면 조기 종료
+if [ $EXIT_CODE -ne 0 ]; then
+  exit $EXIT_CODE
+fi
+
+# =============================================================================
+# 2. 테스트 실행（프로젝트 유형 자동 검출）
+# =============================================================================
+
+TESTS_RAN=0
+
+# --- Node.js ---
+if [ -f "package.json" ]; then
+  # package.json 에 test 스크립트가 있는지 확인
+  HAS_TEST=$(grep -c '"test"' package.json 2>/dev/null || echo "0")
+  if [ "$HAS_TEST" -gt 0 ]; then
+    # "test": "echo ..." 와 같은 플레이스홀더 제외
+    IS_REAL_TEST=$(grep '"test"' package.json | grep -cv 'echo\|no test\|exit' 2>/dev/null || echo "0")
+    if [ "$IS_REAL_TEST" -gt 0 ]; then
+      echo "[pre-push] npm test 실행 중..."
+      npm test 2>&1 || EXIT_CODE=1
+      TESTS_RAN=1
+    fi
+  fi
+fi
+
+# --- Python ---
+if [ $TESTS_RAN -eq 0 ]; then
+  if [ -f "pyproject.toml" ] || [ -f "setup.py" ] || [ -f "setup.cfg" ] || [ -f "requirements.txt" ]; then
+    if command -v pytest >/dev/null 2>&1; then
+      if [ -d "tests" ] || [ -d "test" ]; then
+        echo "[pre-push] pytest 실행 중..."
+        pytest --tb=short -q 2>&1 || EXIT_CODE=1
+        TESTS_RAN=1
+      fi
+    elif command -v python >/dev/null 2>&1; then
+      if [ -d "tests" ] || [ -d "test" ]; then
+        echo "[pre-push] python -m unittest 실행 중..."
+        python -m unittest discover -s tests -q 2>&1 || EXIT_CODE=1
+        TESTS_RAN=1
+      fi
+    fi
+  fi
+fi
+
+# --- Go ---
+if [ $TESTS_RAN -eq 0 ]; then
+  if [ -f "go.mod" ]; then
+    if command -v go >/dev/null 2>&1; then
+      echo "[pre-push] go test 실행 중..."
+      go test ./... -short -count=1 2>&1 || EXIT_CODE=1
+      TESTS_RAN=1
+    fi
+  fi
+fi
+
+# --- 테스트 러너가 없는 경우 ---
+if [ $TESTS_RAN -eq 0 ]; then
+  echo "[pre-push] 테스트 러너가 발견되지 않았습니다（건너뛰기）"
+fi
+
+# --- 결과 ---
+if [ $EXIT_CODE -ne 0 ]; then
+  echo ""
+  echo "[pre-push] 검사에 실패했습니다. 수정 후 다시 push 하세요."
+  echo "[pre-push] 건너뛰기: SKIP_PRE_PUSH=1 git push"
+fi
+
+exit $EXIT_CODE
